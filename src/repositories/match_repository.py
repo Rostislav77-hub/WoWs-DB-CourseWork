@@ -129,3 +129,42 @@ class MatchRepository:
         if deleted:
             self.session.expire_all()
         return deleted
+
+    # ------------------------------------------------------------------
+    # Optimistic Locking (конкурентне оновлення рейтингу гравця)
+    # ------------------------------------------------------------------
+
+    def update_player_rating_optimistic(
+        self,
+        *,
+        player_id: int,
+        new_rating: int,
+        expected_version: int,
+    ) -> Player | None:
+        """
+        Оновлює рейтинг і збільшує version лише за збігу expected_version.
+        Повертає оновленого гравця або None, якщо версія застаріла / гравець видалений.
+        """
+        stmt = (
+            update(Player)
+            .where(
+                Player.player_id == player_id,
+                Player.version == expected_version,
+                Player.deleted_at.is_(None),
+            )
+            .values(
+                rating=new_rating,
+                version=Player.version + 1,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        result = self.session.execute(stmt)
+        if (result.rowcount or 0) == 0:
+            return None
+
+        refresh_stmt = (
+            select(Player)
+            .where(Player.player_id == player_id)
+            .execution_options(populate_existing=True)
+        )
+        return self.session.scalars(refresh_stmt).one()
