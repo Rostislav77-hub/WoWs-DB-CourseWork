@@ -150,3 +150,91 @@ class MatchService:
         created = self.repo.get_match_by_id(match.match_id, include_participants=True)
         assert created is not None
         return created
+
+    # ------------------------------------------------------------------
+    # Читання та жорстке видалення матчів (Hard Delete + CASCADE)
+    # ------------------------------------------------------------------
+
+    def get_match(self, match_id: int, *, include_participants: bool = True) -> Match:
+        match = self.repo.get_match_by_id(
+            match_id, include_participants=include_participants
+        )
+        if match is None:
+            raise NotFoundError(f"Матч match_id={match_id} не знайдено.")
+        return match
+
+    def list_server_matches(
+        self,
+        server_id: int,
+        *,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[Match]:
+        validate_pagination(limit, offset)
+        if date_from is not None and date_to is not None and date_from > date_to:
+            raise ValidationError("Дата початку (date_from) не може бути пізнішою за date_to.")
+
+        if not self.repo.server_exists(server_id):
+            raise NotFoundError(f"Сервер server_id={server_id} не знайдено.")
+
+        return self.repo.list_matches_by_server(
+            server_id,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            offset=offset,
+        )
+
+    def delete_match(self, match_id: int) -> None:
+        """Жорстко видаляє матч разом із записами match_player через ON DELETE CASCADE."""
+        try:
+            deleted = self.repo.delete_match(match_id)
+            if not deleted:
+                raise NotFoundError(f"Матч match_id={match_id} не знайдено.")
+            self.session.commit()
+        except Exception:
+            self.session.rollback()
+            raise
+
+    # ------------------------------------------------------------------
+    # Optimistic Locking (явне оновлення рейтингу з перевіркою версії)
+    # ------------------------------------------------------------------
+
+    def update_player_rating(
+        self,
+        *,
+        player_id: int,
+        new_rating: int,
+        expected_version: int,
+    ) -> Player:
+        """
+        Оновлює рейтинг гравця за механізмом optimistic locking.
+        Викидає OptimisticLockError, якщо інша транзакція вже змінила рядок.
+        """
+        if not _is_strict_int(new_rating) or new_rating < 0:
+            raise ValidationError("Рейтинг (new_rating) має бути цілим числом >= 0.")
+        if not _is_strict_int(expected_version) or expected_version < 1:
+            raise ValidationError("Очікувана версія (expected_version) має бути >= 1.")
+
+        try:
+            updated = self.repo.update_player_rating_optimistic(
+                player_id=player_id,
+                new_rating=new_rating,
+                expected_version=expected_version,
+            )
+            if updated is None:
+                active = self.repo.get_active_players_by_ids([player_id])
+                if not active:
+                    raise NotFoundError(
+                        f"Активного гравця player_id={player_id} не знайдено."
+                    )
+                raise OptimisticLockError(
+                    f"Версія гравця player_id={player_id} застаріла (очікувалась {expected_version})."
+                )
+            self.session.commit()
+            return updated
+        except Exception:
+            self.session.rollback()
+            raise
