@@ -238,3 +238,54 @@ class MatchService:
         except Exception:
             self.session.rollback()
             raise
+
+    # ------------------------------------------------------------------
+    # Аналітичні методи
+    # ------------------------------------------------------------------
+
+    def get_server_match_summary(self) -> list[dict[str, Any]]:
+        return self.repo.get_server_match_summary()
+
+    def get_player_combat_stats(
+        self,
+        player_id: int,
+        *,
+        include_deleted: bool = False,
+    ) -> dict[str, Any]:
+        stats = self.repo.get_player_combat_stats(
+            player_id, include_deleted=include_deleted
+        )
+        if stats is None:
+            raise NotFoundError(f"Гравця player_id={player_id} не знайдено.")
+        return stats
+
+    def get_player_match_history(
+        self,
+        player_id: int,
+        *,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        validate_pagination(limit, offset)
+        # Перевіряємо існування гравця (включно з soft-deleted, бо історія боїв зберігається)
+        if self.repo.get_player_combat_stats(player_id, include_deleted=True) is None:
+            raise NotFoundError(f"Гравця player_id={player_id} не знайдено.")
+        return self.repo.get_player_match_history(
+            player_id, limit=limit, offset=offset
+        )
+
+    def get_top_players_by_server(
+        self,
+        *,
+        server_id: int | None = None,
+        limit_per_server: int = 5,
+    ) -> list[dict[str, Any]]:
+        if not _is_strict_int(limit_per_server) or limit_per_server < 1 or limit_per_server > 100:
+            raise ValidationError("limit_per_server має бути в межах від 1 до 100.")
+        if server_id is not None and not self.repo.server_exists(server_id):
+            raise NotFoundError(f"Сервер server_id={server_id} не знайдено.")
+
+        return self.repo.get_top_players_by_server(
+            server_id=server_id,
+            limit_per_server=limit_per_server,
+        )
