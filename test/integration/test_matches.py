@@ -407,3 +407,174 @@ def test_delete_match_hard_delete_cascades_participants(db_session: Session) -> 
 
     with pytest.raises(NotFoundError):
         service.delete_match(match.match_id)
+
+
+# ----------------------------------------------------------------------
+# Аналітичні запити (CTE без fan-out, статистика, віконні функції)
+# ----------------------------------------------------------------------
+
+
+def test_analytics_server_match_summary_avoids_fanout(db_session: Session) -> None:
+    s1 = _create_server(db_session, name="EU-Primary", region="EU")
+    s2 = _create_server(db_session, name="ASIA-Empty", region="ASIA")
+    p1 = _create_player(db_session, server_id=s1.server_id, nickname="S1", email="s1@wows.gg")
+    p2 = _create_player(db_session, server_id=s1.server_id, nickname="S2", email="s2@wows.gg")
+    p3 = _create_player(db_session, server_id=s1.server_id, nickname="S3", email="s3@wows.gg")
+    db_session.commit()
+
+    service = MatchService(db_session)
+    # Матч 1: 600 сек, 3 учасники
+    service.record_match(
+        server_id=s1.server_id,
+        duration=600,
+        participants=[
+            {"player_id": p1.player_id, "result": "Victory", "score": 1000, "kills": 2},
+            {"player_id": p2.player_id, "result": "Victory", "score": 2000, "kills": 3},
+            {"player_id": p3.player_id, "result": "Defeat", "score": 3000, "kills": 1},
+        ],
+    )
+    # Матч 2: 1200 сек, 1 учасник
+    service.record_match(
+        server_id=s1.server_id,
+        duration=1200,
+        participants=[
+            {"player_id": p1.player_id, "result": "Victory", "score": 2000, "kills": 4},
+        ],
+    )
+
+    summary = service.get_server_match_summary()
+    assert len(summary) == 2
+
+    eu = summary[0]
+    assert eu["server_id"] == s1.server_id
+    assert eu["total_matches"] == 2
+    # Середня тривалість має бути (600 + 1200) / 2 = 900.0, а не 750.0 (без fan-out)
+    assert eu["avg_duration"] == 900.0
+    assert eu["total_participations"] == 4
+    assert eu["avg_score"] == 2000.0
+    assert eu["total_kills"] == 10
+
+    empty = summary[1]
+    assert empty["server_id"] == s2.server_id
+    assert empty["total_matches"] == 0
+    assert empty["total_participations"] == 0
+
+
+def test_analytics_player_combat_stats_and_history_with_soft_delete(
+    db_session: Session,
+) -> None:
+    server = _create_server(db_session, name="EU-Ranked", region="EU")
+    player = _create_player(
+        db_session, server_id=server.server_id, nickname="Shimakaze", email="shima@wows.gg"
+    )
+    db_session.commit()
+
+    service = MatchService(db_session)
+    m1 = service.record_match(
+        server_id=server.server_id,
+        duration=700,
+        match_date=datetime(2026, 12, 1, 14, 0, 0),
+        participants=[
+            {
+                "player_id": player.player_id,
+                "result": "Victory",
+                "score": 2200,
+                "resources_earned": 1200,
+                "kills": 3,
+                "deaths": 1,
+            }
+        ],
+    )
+    m2 = service.record_match(
+        server_id=server.server_id,
+        duration=800,
+        match_date=datetime(2026, 12, 2, 14, 0, 0),
+        participants=[
+            {
+                "player_id": player.player_id,
+                "result": "Defeat",
+                "score": 1000,
+                "resources_earned": 300,
+                "kills": 1,
+                "deaths": 1,
+            }
+        ],
+    )
+
+    stats = service.get_player_combat_stats(player.player_id)
+    assert stats["matches_played"] == 2
+    assert stats["wins"] == 1
+    assert stats["defeats"] == 1
+    assert stats["draws"] == 0
+    assert stats["win_rate_pct"] == 50.0
+    assert stats["total_kills"] == 4
+    assert stats["total_deaths"] == 2
+    assert stats["kd_ratio"] == 2.0
+    assert stats["avg_score"] == 1600.0
+    assert stats["total_resources_earned"] == 1500
+    assert stats["is_deleted"] is False
+
+    history = service.get_player_match_history(player.player_id, limit=5)
+    assert [row["match_id"] for row in history] == [m2.match_id, m1.match_id]
+
+    # Імітуємо soft delete гравця
+    stored = db_session.get(Player, player.player_id)
+    assert stored is not None
+    stored.deleted_at = datetime(2026, 12, 3, 12, 0, 0)
+    db_session.commit()
+
+    with pytest.raises(NotFoundError):
+        service.get_player_combat_stats(player.player_id)
+
+    archived_stats = service.get_player_combat_stats(player.player_id, include_deleted=True)
+    assert archived_stats["is_deleted"] is True
+    assert archived_stats["matches_played"] == 2
+
+    # Історія боїв soft-deleted гравця залишається доступною
+    archived_history = service.get_player_match_history(player.player_id)
+    assert len(archived_history) == 2
+
+
+def test_analytics_top_players_by_server_window_functions(db_session: Session) -> None:
+    s1 = _create_server(db_session, name="EU-Top", region="EU")
+    s2 = _create_server(db_session, name="NA-Top", region="NA")
+
+    p1 = _create_player(db_session, server_id=s1.server_id, nickname="TopA", email="ta@w.gg", rating=2000)
+    p2 = _create_player(db_session, server_id=s1.server_id, nickname="TopB", email="tb@w.gg", rating=2000)
+    p3 = _create_player(db_session, server_id=s1.server_id, nickname="Mid", email="m@w.gg", rating=1500)
+    _create_player(db_session, server_id=s1.server_id, nickname="Low", email="l@w.gg", rating=1100)
+    # Soft-deleted гравець з величезним рейтингом не має потрапляти в топ і середнє
+    _create_player(
+        db_session,
+        server_id=s1.server_id,
+        nickname="BannedTop",
+        email="ban@w.gg",
+        rating=9999,
+        deleted_at=datetime(2026, 12, 1, 9, 0, 0),
+    )
+
+    na1 = _create_player(db_session, server_id=s2.server_id, nickname="NATop", email="na@w.gg", rating=1800)
+    db_session.commit()
+
+    service = MatchService(db_session)
+    top_all = service.get_top_players_by_server(limit_per_server=2)
+
+    s1_rows = [r for r in top_all if r["server_id"] == s1.server_id]
+    s2_rows = [r for r in top_all if r["server_id"] == s2.server_id]
+
+    # DENSE_RANK: двоє на 1-му місці (2000), один на 2-му (1500); Low (ранг 3) відсіяний
+    assert [r["player_id"] for r in s1_rows] == [p1.player_id, p2.player_id, p3.player_id]
+    assert [r["rank_in_server"] for r in s1_rows] == [1, 1, 2]
+    # Середній рейтинг активних на s1: (2000 + 2000 + 1500 + 1100) / 4 = 1650.0
+    assert s1_rows[0]["server_avg_rating"] == 1650.0
+    assert s1_rows[0]["rating_diff_from_avg"] == 350.0
+    assert s1_rows[2]["rating_diff_from_avg"] == -150.0
+
+    assert len(s2_rows) == 1
+    assert s2_rows[0]["player_id"] == na1.player_id
+    assert s2_rows[0]["rank_in_server"] == 1
+
+    # Фільтрація по конкретному серверу
+    only_s2 = service.get_top_players_by_server(server_id=s2.server_id, limit_per_server=5)
+    assert len(only_s2) == 1
+    assert only_s2[0]["server_id"] == s2.server_id
