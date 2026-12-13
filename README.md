@@ -21,7 +21,8 @@
 ```text
 WoWs-DB-CourseWork/
 ├── docs/
-│   └── queries.md          # Аналіз планів EXPLAIN (ANALYZE, BUFFERS) для Блоків 1 і 2
+│   ├── queries.md          # Аналіз планів EXPLAIN (ANALYZE, BUFFERS) для Блоків 1 і 2
+│   └── schema.md           # Схема БД (3НФ), ER-діаграма (Mermaid), обмеження та індекси
 ├── migrations/             # SQL-міграції схеми БД, обмежень, індексів та seed-даних
 ├── src/
 │   ├── models/             # ORM-моделі SQLAlchemy
@@ -83,5 +84,6 @@ pytest -v
 
 ## Документація
 
+* **Схема БД та ER-діаграма:** [`docs/schema.md`](docs/schema.md) — візуальна ER-діаграма (Mermaid), обґрунтування 3НФ, обмеження цілісності та індекси.
 * **Плани виконання та індекси:** [`docs/queries.md`](docs/queries.md) — заміри `EXPLAIN (ANALYZE, BUFFERS)`, перевірка `idx_match_player_player_id`, `idx_player_active_rating`, `idx_player_server_id` та `idx_player_inventory_item_id`.
 * **Внесок учасників:** [`CONTRIBUTIONS.md`](CONTRIBUTIONS.md) — детальний перелік реалізованих модулів, тестів і гілок кожного учасника.
